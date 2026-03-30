@@ -11,6 +11,52 @@ from .utils import check_ollama_health_async, iter_ndjson_chunks, get_ollama_pro
 from .mcp_manager import MCPManager
 
 
+class RequestScopedMCPManager:
+    """Overlay manager combining startup-loaded MCP servers with per-request servers."""
+
+    def __init__(self, base_manager: MCPManager, request_manager: MCPManager | None):
+        self.base_manager = base_manager
+        self.request_manager = request_manager
+        self.ollama_url = base_manager.ollama_url
+        self.system_prompt = getattr(base_manager, "system_prompt", None)
+        self.max_tool_rounds = getattr(base_manager, "max_tool_rounds", None)
+        self.all_tools = list(base_manager.all_tools)
+        if request_manager:
+            self.all_tools.extend(request_manager.all_tools)
+
+    async def call_tool(self, tool_name: str, arguments: dict):
+        """Dispatch tool calls to request-scoped servers first, then to startup servers."""
+        if self.request_manager and self.request_manager.has_tool(tool_name):
+            return await self.request_manager.call_tool(tool_name, arguments)
+        return await self.base_manager.call_tool(tool_name, arguments)
+
+    async def cleanup(self):
+        """Cleanup temporary request-scoped MCP connections."""
+        if self.request_manager:
+            await self.request_manager.cleanup()
+
+    @classmethod
+    async def create(cls, base_manager: MCPManager, servers: Dict[str, Any] | None):
+        """Create an overlay with isolated per-request MCP resources."""
+        if not isinstance(servers, dict) or len(servers) == 0:
+            return base_manager
+
+        request_manager = MCPManager(
+            ollama_url=base_manager.ollama_url,
+            system_prompt=getattr(base_manager, "system_prompt", None),
+        )
+        request_manager.max_tool_rounds = getattr(base_manager, "max_tool_rounds", None)
+        try:
+            for name, server_config in servers.items():
+                await request_manager.connect_server(name, dict(server_config))
+        except BaseException:
+            await request_manager.cleanup()
+            raise
+
+        logger.info(f"Loaded {len(request_manager.all_tools)} request-scoped MCP tools")
+        return cls(base_manager, request_manager)
+
+
 class ProxyService:
     """Service handling all proxy-related operations to Ollama with or without MCP tools"""
 
@@ -21,12 +67,13 @@ class ProxyService:
         # Preserve existing behavior when unset (no timeout for /api/chat). If set, honor it.
         self.http_client = httpx.AsyncClient(timeout=timeout_seconds) if is_set else httpx.AsyncClient(timeout=None)
 
-    def _maybe_prepend_system_prompt(self, messages: list) -> list:
+    def _maybe_prepend_system_prompt(self, messages: list, mcp_manager: MCPManager | RequestScopedMCPManager | None = None) -> list:
         """If a system prompt is configured on the MCP manager, ensure it is the first message.
 
         Does not duplicate if the first message already has role 'system'.
         """
-        system_prompt = getattr(self.mcp_manager, "system_prompt", None)
+        manager = mcp_manager or self.mcp_manager
+        system_prompt = getattr(manager, "system_prompt", None)
         if not system_prompt:
             return messages
 
@@ -60,13 +107,32 @@ class ProxyService:
             raise httpx.RequestError("Ollama server not accessible", request=None)
 
         try:
+            request_scoped_manager = await self._resolve_request_mcp_manager(payload)
             if stream:
+                async def stream_with_cleanup():
+                    try:
+                        async for chunk in self._proxy_with_tools_streaming(
+                            endpoint="/api/chat",
+                            payload=payload,
+                            mcp_manager=request_scoped_manager,
+                        ):
+                            yield chunk
+                    finally:
+                        await request_scoped_manager.cleanup()
+
                 return StreamingResponse(
-                    self._proxy_with_tools_streaming(endpoint="/api/chat", payload=payload),
+                    stream_with_cleanup(),
                     media_type="application/json",
                 )
             else:
-                return await self._proxy_with_tools_non_streaming(endpoint="/api/chat", payload=payload)
+                try:
+                    return await self._proxy_with_tools_non_streaming(
+                        endpoint="/api/chat",
+                        payload=payload,
+                        mcp_manager=request_scoped_manager,
+                    )
+                finally:
+                    await request_scoped_manager.cleanup()
         except httpx.HTTPStatusError as e:
             logger.error(f"Chat proxy failed: {e.response.text}")
             raise
@@ -100,16 +166,22 @@ class ProxyService:
             buffer_chunk = json.dumps(json_obj).encode() + b"\n"
             yield buffer_chunk
 
-    async def _proxy_with_tools_non_streaming(self, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    async def _proxy_with_tools_non_streaming(
+        self,
+        endpoint: str,
+        payload: Dict[str, Any],
+        mcp_manager: MCPManager | RequestScopedMCPManager,
+    ) -> Dict[str, Any]:
         """Handle non-streaming chat requests with tools"""
         payload = dict(payload)
+        payload.pop("mcp", None)
         payload["stream"] = False  # Explicitly disable streaming to get single JSON response
-        payload["tools"] = self.mcp_manager.all_tools if self.mcp_manager.all_tools else None
+        payload["tools"] = mcp_manager.all_tools if mcp_manager.all_tools else None
         messages = payload.get("messages") or []
-        messages = self._maybe_prepend_system_prompt(messages)
+        messages = self._maybe_prepend_system_prompt(messages, mcp_manager)
 
         # Get max tool rounds from app state (None means unlimited)
-        max_rounds = getattr(self.mcp_manager, "max_tool_rounds", None)
+        max_rounds = getattr(mcp_manager, "max_tool_rounds", None)
         current_round = 0
 
         # Loop to handle potentially multiple rounds of tool calls
@@ -132,7 +204,7 @@ class ProxyService:
             messages.append({"role": "assistant", "content": response_content, "tool_calls": tool_calls})
 
             # Execute tool calls and add results to messages
-            messages = await self._handle_tool_calls(messages, tool_calls)
+            messages = await self._handle_tool_calls(messages, tool_calls, mcp_manager)
 
             # Check if we've reached the maximum number of rounds
             current_round += 1
@@ -144,24 +216,30 @@ class ProxyService:
 
             # Continue loop to get next response
 
-    async def _proxy_with_tools_streaming(self, endpoint: str, payload: Dict[str, Any]) -> AsyncGenerator[bytes, None]:
+    async def _proxy_with_tools_streaming(
+        self,
+        endpoint: str,
+        payload: Dict[str, Any],
+        mcp_manager: MCPManager | RequestScopedMCPManager,
+    ) -> AsyncGenerator[bytes, None]:
         """Handle streaming chat requests with tools"""
 
         payload = dict(payload)
-        payload["tools"] = self.mcp_manager.all_tools if self.mcp_manager.all_tools else None
+        payload.pop("mcp", None)
+        payload["tools"] = mcp_manager.all_tools if mcp_manager.all_tools else None
         messages = list(payload.get("messages") or [])
-        messages = self._maybe_prepend_system_prompt(messages)
+        messages = self._maybe_prepend_system_prompt(messages, mcp_manager)
 
         async def stream_ollama(payload_to_send):
             async with httpx.AsyncClient(timeout=None) as client:
                 async with client.stream(
-                    "POST", f"{self.mcp_manager.ollama_url}{endpoint}", json=payload_to_send
+                    "POST", f"{mcp_manager.ollama_url}{endpoint}", json=payload_to_send
                 ) as resp:
                     async for chunk in resp.aiter_bytes():
                         yield chunk
 
         # Get max tool rounds from app state (None means unlimited)
-        max_rounds = getattr(self.mcp_manager, "max_tool_rounds", None)
+        max_rounds = getattr(mcp_manager, "max_tool_rounds", None)
         current_round = 0
 
         # Loop to handle potentially multiple rounds of tool calls
@@ -194,7 +272,7 @@ class ProxyService:
 
             # Tool calls detected; execute them
             messages.append({"role": "assistant", "content": response_text, "tool_calls": tool_calls})
-            messages = await self._handle_tool_calls(messages, tool_calls)
+            messages = await self._handle_tool_calls(messages, tool_calls, mcp_manager)
 
             # Check if we've reached the maximum number of rounds
             current_round += 1
@@ -214,15 +292,29 @@ class ProxyService:
             logger.debug(f"Extracted tool_calls from response: {tool_calls}")
         return tool_calls
 
-    async def _handle_tool_calls(self, messages: list, tool_calls: list) -> list:
+    async def _handle_tool_calls(
+        self,
+        messages: list,
+        tool_calls: list,
+        mcp_manager: MCPManager | RequestScopedMCPManager,
+    ) -> list:
         """Process tool calls and get results"""
         for tool_call in tool_calls:
             tool_name = tool_call["function"]["name"]
             arguments = tool_call["function"]["arguments"]
-            tool_result = await self.mcp_manager.call_tool(tool_name, arguments)
+            tool_result = await mcp_manager.call_tool(tool_name, arguments)
             logger.debug(f"Tool {tool_name} called with args {arguments}, result: {tool_result}")
             messages.append({"role": "tool", "tool_name": tool_name, "content": tool_result})
         return messages
+
+    async def _resolve_request_mcp_manager(self, payload: Dict[str, Any]) -> MCPManager | RequestScopedMCPManager:
+        """Build a request-scoped MCP overlay when the chat payload includes dynamic MCP servers."""
+        request_mcp = payload.get("mcp")
+        if not isinstance(request_mcp, dict):
+            return self.mcp_manager
+
+        servers = request_mcp.get("servers")
+        return await RequestScopedMCPManager.create(self.mcp_manager, servers)
 
     async def proxy_generic_request(self, path: str, request: Request) -> Response:
         """Proxy any request to Ollama

@@ -2,6 +2,7 @@
 
 import json
 import sys
+from pathlib import Path
 from typing import List, Dict
 from contextlib import AsyncExitStack
 import os
@@ -12,6 +13,16 @@ from mcp.client.stdio import stdio_client
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from .utils import expand_dict_env_vars, get_ollama_proxy_timeout_config
+
+
+def _normalize_transport_headers(headers: dict | None) -> dict:
+    if not headers:
+        return {}
+    authorization = next((value for key, value in headers.items() if key.lower() == "authorization"), None)
+    normalized = {key: value for key, value in headers.items() if key.lower() != "authorization"}
+    if authorization:
+        normalized["Authorization"] = authorization
+    return normalized
 
 
 class MCPManager:
@@ -49,10 +60,53 @@ class MCPManager:
             logger.error(f"Config file '{config_path}' missing 'mcpServers' key")
             raise ValueError(f"Config file '{config_path}' missing 'mcpServers' key")
 
+        await self.load_servers_from_dict(config, config_dir)
+
+    async def load_servers_from_dict(self, config: dict, config_dir: str | Path | None = None):
+        """Load and connect to MCP servers from an in-memory config dict."""
+        if "mcpServers" not in config:
+            raise ValueError("MCP config missing 'mcpServers' key")
+
+        resolved_dir = os.fspath(config_dir) if config_dir is not None else os.getcwd()
         for name, server_config in config["mcpServers"].items():
             resolved_config = dict(server_config)
-            resolved_config["cwd"] = config_dir
+            resolved_config["cwd"] = resolved_dir
             await self._connect_server(name, resolved_config)
+
+    def has_tool(self, tool_name: str) -> bool:
+        """Return True when this manager exposes the given fully-qualified tool name."""
+        return any(tool["function"]["name"] == tool_name for tool in self.all_tools)
+
+    async def connect_server(self, name: str, config: dict):
+        """Connect to a single MCP server."""
+        await self._connect_server(name, config)
+
+    @staticmethod
+    def _qualified_tool_name(server_name: str, tool_name: str) -> str:
+        return f"{server_name}.{tool_name}"
+
+    def _register_tool(self, server_name: str, tool) -> dict:
+        colliding_tools = [existing for existing in self.all_tools if existing["original_name"] == tool.name]
+
+        if colliding_tools:
+            for existing in colliding_tools:
+                existing["function"]["name"] = self._qualified_tool_name(existing["server"], existing["original_name"])
+            exposed_name = self._qualified_tool_name(server_name, tool.name)
+        else:
+            exposed_name = tool.name
+
+        tool_def = {
+            "type": "function",
+            "function": {
+                "name": exposed_name,
+                "description": tool.description,
+                "parameters": tool.inputSchema,
+            },
+            "server": server_name,
+            "original_name": tool.name,
+        }
+        self.all_tools.append(tool_def)
+        return tool_def
 
     async def _connect_server(self, name: str, config: dict):
         """Connect to a single MCP server"""
@@ -89,7 +143,15 @@ class MCPManager:
                 read, write = transport
             elif "url" in config:
                 url = config["url"]
-                headers = config.get("headers", {})
+                headers = _normalize_transport_headers(config.get("headers", {}))
+
+                logger.info(
+                    "Connecting MCP server '{}' url={} header_keys={} has_authorization={}",
+                    name,
+                    url,
+                    list(headers.keys()),
+                    isinstance(headers.get("Authorization"), str) and len(headers["Authorization"]) > 0,
+                )
 
                 # Determine connection type by URL suffix or default to StreamableHTTP
                 if url.rstrip("/").endswith("/sse"):
@@ -139,19 +201,8 @@ class MCPManager:
                 # No filter or empty filter list: add all tools
                 filtered_tools = list(meta.tools)
 
-            # Add filtered tools to the manager
-            for tool in filtered_tools:
-                tool_def = {
-                    "type": "function",
-                    "function": {
-                        "name": f"{name}.{tool.name}",
-                        "description": tool.description,
-                        "parameters": tool.inputSchema,
-                    },
-                    "server": name,
-                    "original_name": tool.name,
-                }
-                self.all_tools.append(tool_def)
+            # Add filtered tools to the manager.
+            registered_tool_defs = [self._register_tool(name, tool) for tool in filtered_tools]
 
             # Transfer ownership of the server stack to the main exit stack
             self.exit_stack.push_async_callback(server_stack.pop_all().aclose)
@@ -175,7 +226,7 @@ class MCPManager:
                     if excluded_tools:
                         logger.info(f"Server '{name}': excluded tools [{', '.join(excluded_tools)}]")
             else:
-                all_tool_names_list = [tool.name for tool in filtered_tools]
+                all_tool_names_list = [tool["function"]["name"] for tool in registered_tool_defs]
                 logger.info(f"Connected to '{name}' with {len(meta.tools)} tools")
                 if all_tool_names_list:
                     logger.info(f"Server '{name}': available tools [{', '.join(all_tool_names_list)}]")
